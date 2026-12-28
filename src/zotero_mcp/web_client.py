@@ -8,6 +8,8 @@ import ipaddress
 import logging
 import math
 import re
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -782,6 +784,9 @@ def _describe_write_error(exc: Exception) -> str:
 # already excluded by /items/top, but standalone ones are top-level.
 _NON_BIBLIOGRAPHIC_TYPES = frozenset({"attachment", "note", "annotation"})
 _DEDUP_PAGE_SIZE = 100  # Zotero API max per page
+_DOI_INDEX_SECONDS = 60.0
+# Desktop only sees a web-created item after it syncs, so remember it meanwhile.
+_RECENT_CREATE_SECONDS = 600.0
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _EXTRA_DOI_RE = re.compile(r"^\s*DOI:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
 _TITLE_STOPWORDS = frozenset(
@@ -982,6 +987,10 @@ class WebClient:
         self._ncbi_api_key = get_config().ncbi_api_key
         # Set by the dedup helpers when a duplicate check fails transiently (ZOT-26).
         self._dedup_check_failed = False
+        self._doi_lock = threading.Lock()
+        self._doi_index: dict[str, dict] = {}
+        self._doi_index_expires = 0.0
+        self._recent_creates: dict[str, tuple[float, dict]] = {}
         # monotonic deadline from Zotero's `Backoff` header (ZOT-40); reads
         # sleep out any remaining window before hitting the API again.
         self._backoff_until = 0.0
@@ -1047,7 +1056,7 @@ class WebClient:
         tag: str | None = None,
         start: int = 0,
     ) -> list[dict]:
-        """Search items via Web API. Excludes attachments and notes.
+        """Search items via Web API. Excludes attachments and child notes.
 
         Args:
             query: Keyword search string.
@@ -1061,16 +1070,21 @@ class WebClient:
         """
         from zotero_mcp.local_client import _format_summary
 
-        params: dict = {"q": query, "limit": limit}
-        if item_type:
-            params["itemType"] = item_type
+        params: dict = {"q": query, "limit": limit, "itemType": item_type or "-attachment"}
         if tag:
             params["tag"] = tag
         if start:
             params["start"] = start
-        resp = self._read_get("/items/top", params=params, timeout=SEARCH_TIMEOUT)
+        path = "/items" if item_type in {"attachment", "note"} else "/items/top"
+        resp = self._read_get(path, params=params, timeout=SEARCH_TIMEOUT)
         resp.raise_for_status()
         return [_format_summary(item) for item in resp.json()]
+
+    def items_with_doi(self, doi: str) -> list[dict]:
+        """Find items by exact DOI, which Zotero's quick search does not match."""
+        from zotero_mcp.local_client import _scan_for_doi
+
+        return _scan_for_doi(self._top_items_page, doi)
 
     def get_item(self, item_key: str, fmt: str = "json") -> dict | str:
         """Get item metadata or BibTeX via Web API."""
@@ -1104,7 +1118,7 @@ class WebClient:
         """Get items in a collection via Web API."""
         from zotero_mcp.local_client import _format_summary
 
-        params: dict = {"limit": limit}
+        params: dict = {"limit": limit, "itemType": "-attachment"}
         if start:
             params["start"] = start
         resp = self._read_get(f"/collections/{collection_key}/items/top", params=params)
@@ -1290,8 +1304,35 @@ class WebClient:
             raise RuntimeError(f"Expected dict for item {item_key}, got BibTeX string")
         return result
 
+    def _library_by_doi(self) -> dict[str, dict]:
+        """Map each DOI in the library to its record, rebuilt at most once a minute.
+
+        Zotero's quick search does not match the DOI field, so finding a DOI
+        means reading the records. The lock keeps parallel checks to one scan.
+        """
+        with self._doi_lock:
+            if time.monotonic() >= self._doi_index_expires:
+                records, _ = self._fetch_dedup_records(None, sys.maxsize)
+                self._doi_index = {r["doi"]: r for r in reversed(records) if r["doi"]}
+                self._doi_index_expires = time.monotonic() + _DOI_INDEX_SECONDS
+            return self._doi_index
+
+    def _remember_created(self, key: str, metadata: dict) -> None:
+        """Let the DOI check see an item that desktop has not synced yet."""
+        record = _dedup_record({**metadata, "key": key})
+        if record["doi"]:
+            expires = time.monotonic() + _RECENT_CREATE_SECONDS
+            self._recent_creates[record["doi"]] = (expires, record)
+
+    def _forget_dois(self, keys: set[str]) -> None:
+        """Stop reporting trashed items as already in the library."""
+        self._doi_index_expires = 0.0
+        self._recent_creates = {
+            doi: entry for doi, entry in self._recent_creates.items() if entry[1]["key"] not in keys
+        }
+
     def _check_duplicate_doi(self, doi: str) -> dict | None:
-        """Check if a DOI already exists in the library. Returns item summary or None.
+        """Check if a DOI already exists in the library. Returns its record or None.
 
         On a transient check failure (timeout/429/network), sets
         ``self._dedup_check_failed`` so the caller can warn the user that the
@@ -1299,17 +1340,14 @@ class WebClient:
         creating a duplicate.
         """
         self._dedup_check_failed = False
-        if not doi:
+        wanted = _normalize_doi(doi)
+        if not wanted:
             return None
-        # Try local first (faster), fall back to web search
+        expires, record = self._recent_creates.get(wanted, (0.0, None))
+        if record and time.monotonic() < expires:
+            return record
         try:
-            if self._local:
-                results = self._local.search_items(doi, limit=10)
-            else:
-                results = self.search_items(doi, limit=10)
-            for item in results:
-                if item.get("DOI", "").strip().lower() == doi.strip().lower():
-                    return item
+            return self._library_by_doi().get(wanted)
         except Exception as exc:
             logger.warning("Duplicate DOI check failed for %s: %s", doi, exc)
             self._dedup_check_failed = True
@@ -1580,6 +1618,7 @@ class WebClient:
         resp.raise_for_status()
 
         key = self._extract_created_key(resp.json())
+        self._remember_created(key, metadata)
         logger.info("Created item %s from identifier %s", key, identifier)
         return self._with_dedup_warning(
             {
@@ -2290,6 +2329,7 @@ class WebClient:
         resp.raise_for_status()
 
         key = self._extract_created_key(resp.json())
+        self._remember_created(key, metadata)
         logger.info("Created item %s from URL %s", key, url)
         result = {
             "key": key,
@@ -2446,6 +2486,7 @@ class WebClient:
         resp.raise_for_status()
 
         key = self._extract_created_key(resp.json())
+        self._remember_created(key, metadata)
         return self._with_dedup_warning(
             {
                 "key": key,
@@ -2874,6 +2915,7 @@ class WebClient:
                 trashed.append(payload[int(idx)]["key"])
             for idx in body.get("unchanged", {}):
                 trashed.append(payload[int(idx)]["key"])  # already in trash
+            self._forget_dois(set(trashed))
             for idx, err in body.get("failed", {}).items():
                 k = payload[int(idx)]["key"]
                 failed.append(k)

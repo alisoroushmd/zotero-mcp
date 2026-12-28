@@ -27,6 +27,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **DOI lookups and duplicate checks.** Zotero's quick search does not match
+  DOIs, so `create_item` could add a paper twice and `in_library` could wrongly
+  be false. Both now read the DOI from the records, scanning the library at most
+  once a minute. `search_items` accepts a DOI as the whole query.
+  (`web_client.py`, `local_client.py`, `server.py`)
+- **Searches and collection listings leave out attachments.** Zotero ignored the
+  combined filter used before. Standalone notes are still listed.
+- **Linked attachments show their file name** instead of a blank.
+- **Semantic Scholar limits.** A busy response is retried three times over 30
+  seconds, a rejected key is dropped in favour of keyless requests, and
+  `server_status` reports the key as set, not set or rejected. Errors now name
+  the service that failed instead of always blaming the Zotero API.
 - **`find_related_papers` always failed.** Seed papers were sent to Semantic
   Scholar in the wrong format, so it answered 400. They are now sent as
   `DOI:` strings. (`semantic_scholar_client.py`)

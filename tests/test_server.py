@@ -1,10 +1,12 @@
 """Tests for MCP server tool registration and timeout handling."""
 
 import asyncio
+import json
 import time
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 
@@ -1048,3 +1050,44 @@ def test_find_duplicates_limit_is_a_scan_bound_not_page_size():
         mock_web.return_value.find_duplicates.assert_called_once_with(None, 3000)
         srv.find_duplicates(limit=10**9)
         assert mock_web.return_value.find_duplicates.call_args.args[1] == srv._MAX_DEDUP_SCAN
+
+
+def test_api_error_names_the_service_that_failed():
+    import zotero_mcp.server as srv
+
+    @srv._handle_tool_errors
+    def busy():
+        request = httpx.Request(
+            "POST", "https://api.semanticscholar.org/recommendations/v1/papers/"
+        )
+        raise httpx.HTTPStatusError("", request=request, response=httpx.Response(429))
+
+    assert json.loads(busy())["message"].startswith("Semantic Scholar returned 429")
+
+
+def test_search_by_doi_uses_the_exact_lookup(monkeypatch):
+    import zotero_mcp.server as srv
+
+    item = {"key": "HIT", "item_type": "journalArticle", "tags": []}
+    calls = []
+    monkeypatch.setattr(srv, "_read_local_or_web", lambda m, *a, **k: calls.append(m) or [item])
+    assert json.loads(srv.search_items("https://doi.org/10.1055/a-0808-3186"))["count"] == 1
+    assert json.loads(srv.search_items("10.1055/a-0808-3186", item_type="book"))["count"] == 0
+    srv.search_items("gastric atrophy")
+    assert calls == ["items_with_doi", "items_with_doi", "search_items"]
+
+
+@pytest.mark.parametrize(
+    ("attachment", "name"),
+    [
+        ({"filename": "a.pdf", "path": "attachments:GIM/b.pdf"}, "a.pdf"),
+        ({"path": "attachments:GIM/b.pdf"}, "b.pdf"),
+        ({"path": "/Users/x/c.pdf", "title": "PDF"}, "c.pdf"),
+        ({"title": "Publisher page"}, "Publisher page"),
+        ({}, ""),
+    ],
+)
+def test_attachment_name(attachment, name):
+    import zotero_mcp.server as srv
+
+    assert srv._attachment_name(attachment) == name

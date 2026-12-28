@@ -187,5 +187,6 @@ def format_status(caps: ServerCapabilities) -> dict:
         "modes": modes,
         "available_tools": available_tools,
         "unavailable_tools": unavailable_tools,
+        "semantic_scholar_key": "set" if cfg.semantic_scholar_api_key else "not set",
         "warnings": warnings,
     }

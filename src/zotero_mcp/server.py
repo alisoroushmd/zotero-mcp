@@ -487,6 +487,26 @@ def _error_response(code: str, message: str, **extra) -> dict:
     return {"error": code, "message": message, **extra}
 
 
+_SERVICES = {
+    "api.zotero.org": "Zotero API",
+    "localhost": "Zotero desktop",
+    "api.semanticscholar.org": "Semantic Scholar",
+    "api.openalex.org": "OpenAlex",
+    "api.crossref.org": "CrossRef",
+    "api.unpaywall.org": "Unpaywall",
+    "eutils.ncbi.nlm.nih.gov": "PubMed",
+}
+
+
+def _service_name(exc: httpx.HTTPError) -> str:
+    """Name the service a failed request went to, so its limits aren't blamed on Zotero."""
+    try:
+        host = exc.request.url.host
+    except RuntimeError:  # httpx raises this when no request is attached
+        return "An external service"
+    return _SERVICES.get(host, host)
+
+
 def _handle_tool_errors(fn):
     """Decorator that converts exceptions to structured JSON error responses.
 
@@ -496,7 +516,7 @@ def _handle_tool_errors(fn):
 
     - ``ValueError`` (incl. ``json.JSONDecodeError``) -> ``invalid_input``
     - ``httpx.HTTPStatusError`` -> ``api_error`` (status code + truncated body so
-      the caller can act on Zotero's explanation, e.g. "item version mismatch")
+      the caller can act on the service's explanation, e.g. "item version mismatch")
     - ``httpx.TimeoutException`` -> ``timeout``
     - any other ``httpx.HTTPError`` (connect/read/DNS/protocol) -> ``network_error``
     - ``ItemVersionConflictError`` -> ``version_conflict`` (412 persisted after
@@ -523,16 +543,16 @@ def _handle_tool_errors(fn):
             return json.dumps(
                 _error_response(
                     "api_error",
-                    f"Zotero API returned {exc.response.status_code}"
+                    f"{_service_name(exc)} returned {exc.response.status_code}"
                     + (f": {body}" if body else ""),
                     status_code=exc.response.status_code,
                 )
             )
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
             return json.dumps(
                 _error_response(
                     "timeout",
-                    "Zotero API timed out. Try again or reduce the operation size.",
+                    f"{_service_name(exc)} timed out. Try again or reduce the operation size.",
                 )
             )
         except httpx.HTTPError as exc:
@@ -541,7 +561,7 @@ def _handle_tool_errors(fn):
             return json.dumps(
                 _error_response(
                     "network_error",
-                    f"Network error contacting an external service "
+                    f"Network error contacting {_service_name(exc)} "
                     f"({exc.__class__.__name__}). Check your connection and retry.",
                 )
             )
@@ -586,10 +606,19 @@ def _handle_tool_errors(fn):
 def server_status() -> str:
     """Probe Zotero services and report available modes and tools."""
     caps = check_capabilities()
-    return json.dumps(format_status(caps), ensure_ascii=False)
+    status = format_status(caps)
+    if _s2 is not None and _s2.key_rejected:
+        status["semantic_scholar_key"] = "rejected"
+    return json.dumps(status, ensure_ascii=False)
 
 
 # -- Read tools (web API primary, local API fallback) --
+
+
+# A query that is nothing but a DOI, with or without a resolver prefix.
+_DOI_QUERY_RE = re.compile(
+    r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/\S+", re.IGNORECASE
+)
 
 
 def _read_local_or_web(local_method: str, *args, **kwargs):
@@ -626,7 +655,7 @@ def _read_local_or_web(local_method: str, *args, **kwargs):
     description=(
         "Search Zotero library items by keyword. Use this when the user asks to "
         "find papers, look up references, or search their library. Supports title, "
-        "author, and tag matching. Filter by item_type (e.g. 'journalArticle', "
+        "author, and tag matching, or a DOI as the whole query. Filter by item_type (e.g. 'journalArticle', "
         "'book') or tag (exact tag name)."
     ),
     annotations=_RR,
@@ -640,13 +669,13 @@ def search_items(
     offset: Annotated[int, Field(ge=0)] = 0,
     response_format: Literal["json", "markdown"] = "json",
 ) -> str:
-    """Search for items by keyword. Excludes attachments and notes.
+    """Search for items by keyword or DOI. Excludes attachments and child notes.
 
     Returns a pagination envelope: items, count, offset, limit, has_more, and
     next_offset (pass it back as ``offset`` to page through large libraries).
 
     Args:
-        query: Words to match in title, author, or tag. DOIs are not matched.
+        query: Words to match in title, author, or tag; or one DOI, matched exactly.
         limit: Maximum items to return (default 25).
         item_type: Zotero item type to keep, e.g. "journalArticle" or "book".
         tag: Exact tag name to filter by.
@@ -656,6 +685,14 @@ def search_items(
     """
     lim = _clamp_limit(limit)
     off = max(0, int(offset))
+    if _DOI_QUERY_RE.fullmatch(query.strip()):
+        found = [
+            item
+            for item in _read_local_or_web("items_with_doi", query)
+            if (not item_type or item["item_type"] == item_type)
+            and (not tag or tag in item["tags"])
+        ]
+        return _render(_paginate(found[off : off + lim], offset=off, limit=lim), response_format)
     items = _read_local_or_web(
         "search_items",
         query,
@@ -747,6 +784,12 @@ def get_notes(parent_key: str) -> str:
     return json.dumps({"items": results, "count": len(results)}, ensure_ascii=False)
 
 
+def _attachment_name(att: dict) -> str:
+    """File name of an attachment. Linked files carry a path instead of a filename."""
+    path = att.get("path", "").removeprefix("attachments:")
+    return att.get("filename") or re.split(r"[\\/]", path)[-1] or att.get("title", "")
+
+
 @mcp.tool(
     description=(
         "List file attachments (PDFs, etc.) on a Zotero item with availability status. "
@@ -781,7 +824,7 @@ def get_item_attachments(parent_key: str) -> str:
         results.append(
             {
                 "key": att.get("key", ""),
-                "filename": att.get("filename", ""),
+                "filename": _attachment_name(att),
                 "contentType": att.get("contentType", ""),
                 "availability": link_mode_map.get(link_mode, "metadata_only"),
             }

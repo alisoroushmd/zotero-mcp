@@ -14,7 +14,7 @@ LOCAL_BASE = "http://localhost:23119/api"
 @respx.mock
 def test_search_items_returns_summaries():
     """search_items returns formatted item summaries."""
-    respx.get(f"{LOCAL_BASE}/users/0/items").mock(
+    respx.get(f"{LOCAL_BASE}/users/0/items/top").mock(
         return_value=httpx.Response(
             200,
             json=[
@@ -122,7 +122,7 @@ def test_get_collections():
 @respx.mock
 def test_get_collection_items():
     """get_collection_items returns summaries for collection."""
-    respx.get(f"{LOCAL_BASE}/users/0/collections/COL1/items").mock(
+    respx.get(f"{LOCAL_BASE}/users/0/collections/COL1/items/top").mock(
         return_value=httpx.Response(
             200,
             json=[
@@ -260,9 +260,22 @@ def test_get_attachment_path_returns_none_when_storage_file_missing():
 @respx.mock
 def test_connection_error_gives_clear_message():
     """Connection refused gives actionable error message."""
-    respx.get(f"{LOCAL_BASE}/users/0/items").mock(
+    respx.get(f"{LOCAL_BASE}/users/0/items/top").mock(
         side_effect=httpx.ConnectError("Connection refused")
     )
     client = LocalClient(probe=False)
     with pytest.raises(RuntimeError, match="Local Read mode requires Zotero desktop"):
         client.search_items("test")
+
+
+@respx.mock
+def test_items_with_doi_reads_every_page_and_ignores_case():
+    """The DOI is on page two, stored with a resolver prefix and capitals."""
+    page_one = [{"key": f"K{i}", "data": {"key": f"K{i}", "DOI": f"10.1/{i}"}} for i in range(100)]
+    match = {"key": "HIT", "data": {"key": "HIT", "DOI": "https://doi.org/10.1055/A-0808"}}
+    route = respx.get(f"{LOCAL_BASE}/users/0/items/top").mock(
+        side_effect=[httpx.Response(200, json=page_one), httpx.Response(200, json=[match])]
+    )
+    found = LocalClient(probe=False).items_with_doi("doi:10.1055/a-0808")
+    assert [item["key"] for item in found] == ["HIT"]
+    assert route.call_count == 2

@@ -577,3 +577,33 @@ def test_title_clustering_stays_fast_on_5000_items():
 
     assert any({i["key"] for i in g["items"]} >= {"K00010", "DUPKEY01"} for g in groups)
     assert elapsed < 10.0, f"title clustering took {elapsed:.1f}s"
+
+
+def _library(*dois):
+    return [
+        {"key": f"K{i}", "data": {"key": f"K{i}", "itemType": "journalArticle", "DOI": doi}}
+        for i, doi in enumerate(dois)
+    ]
+
+
+@respx.mock
+def test_doi_check_scans_the_library_once_for_many_dois():
+    """Quick search never matches a DOI, so the check reads the records, once."""
+    client = _make_client()
+    route = respx.get(f"{client._base}/items/top").mock(
+        return_value=httpx.Response(200, json=_library("10.1/A", "10.1/b"))
+    )
+    assert client._check_duplicate_doi("https://doi.org/10.1/a")["key"] == "K0"
+    assert client._check_duplicate_doi("10.1/B")["key"] == "K1"
+    assert client._check_duplicate_doi("10.1/missing") is None
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_doi_check_sees_items_created_before_desktop_syncs():
+    client = _make_client()
+    respx.get(f"{client._base}/items/top").mock(return_value=httpx.Response(200, json=[]))
+    client._remember_created("NEW1", {"itemType": "journalArticle", "DOI": "10.1/new"})
+    assert client._check_duplicate_doi("10.1/NEW")["key"] == "NEW1"
+    client._forget_dois({"NEW1"})
+    assert client._check_duplicate_doi("10.1/new") is None

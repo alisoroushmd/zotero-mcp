@@ -168,3 +168,29 @@ def test_seeds_are_sent_as_prefixed_strings():
     assert json.loads(route.calls.last.request.content)["positivePaperIds"] == [
         "DOI:10.1055/a-0808-3186"
     ]
+
+
+@respx.mock
+def test_busy_service_is_retried_three_times_then_reported():
+    route = respx.post(url__regex=r".*/recommendations/v1/papers/.*").mock(
+        return_value=httpx.Response(429)
+    )
+    with patch("time.sleep") as mock_sleep, pytest.raises(httpx.HTTPStatusError):
+        SemanticScholarClient().get_recommendations(["10.1/seed"])
+    assert route.call_count == 4
+    assert [call.args[0] for call in mock_sleep.call_args_list] == [5.0, 10.0, 15.0]
+
+
+@respx.mock
+def test_rejected_key_falls_back_to_keyless():
+    route = respx.post(url__regex=r".*/recommendations/v1/papers/.*").mock(
+        side_effect=[
+            httpx.Response(403),
+            httpx.Response(200, json={"recommendedPapers": []}),
+        ]
+    )
+    client = SemanticScholarClient(api_key="made-up")
+    assert client.get_recommendations(["10.1/seed"]) == []
+    assert client.key_rejected is True
+    assert "x-api-key" in route.calls[0].request.headers
+    assert "x-api-key" not in route.calls[1].request.headers

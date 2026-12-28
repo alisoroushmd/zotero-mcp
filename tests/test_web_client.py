@@ -137,15 +137,15 @@ def test_search_items_passes_tag_param():
 
 
 @respx.mock
-def test_search_items_no_filters_omits_params():
-    """search_items without filters sends no itemType or tag params."""
+def test_search_items_without_filters_leaves_out_attachments():
+    """search_items without filters drops attachments and sends no tag."""
     route = respx.get(f"{WEB_BASE}/users/12345/items/top").mock(
         return_value=httpx.Response(200, json=[_ITEM_STUB])
     )
     client = WebClient(api_key="k", user_id="12345")
     client.search_items("cancer")
     params = route.calls[0].request.url.params
-    assert "itemType" not in params
+    assert params["itemType"] == "-attachment"
     assert "tag" not in params
 
 
@@ -267,7 +267,7 @@ def test_create_item_unresolvable_identifier():
 def test_create_item_duplicate_doi_returns_existing():
     """Returns existing item key when DOI already in library."""
     LOCAL_BASE = "http://localhost:23119/api"
-    respx.get(f"{LOCAL_BASE}/users/0/items").mock(
+    respx.get(f"{LOCAL_BASE}/users/0/items/top").mock(
         return_value=httpx.Response(
             200,
             json=[

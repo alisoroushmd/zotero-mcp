@@ -2,6 +2,7 @@
 
 import logging
 import os
+from collections.abc import Callable
 
 import httpx
 
@@ -61,7 +62,7 @@ class LocalClient:
         tag: str | None = None,
         start: int = 0,
     ) -> list[dict]:
-        """Keyword search across the library. Excludes attachments and notes.
+        """Keyword search across the library. Excludes attachments and child notes.
 
         Args:
             query: Keyword search string.
@@ -76,14 +77,20 @@ class LocalClient:
         params: dict = {
             "q": query,
             "limit": limit,
-            "itemType": item_type if item_type else "-attachment || -note",
+            "itemType": item_type or "-attachment",
         }
         if tag:
             params["tag"] = tag
         if start:
             params["start"] = start
-        resp = self._get("/users/0/items", params=params)
+        # Attachments and notes are usually children, which /items/top leaves out.
+        path = "/users/0/items" if item_type in {"attachment", "note"} else "/users/0/items/top"
+        resp = self._get(path, params=params)
         return [_format_summary(item) for item in resp.json()]
+
+    def items_with_doi(self, doi: str) -> list[dict]:
+        """Find items by exact DOI, which Zotero's quick search does not match."""
+        return _scan_for_doi(self.top_items_page, doi)
 
     def get_item(self, item_key: str, fmt: str = "json") -> dict | str:
         """Get full metadata for a single item by its key.
@@ -124,12 +131,12 @@ class LocalClient:
         """Get items in a specific collection."""
         params: dict = {
             "limit": limit,
-            "itemType": "-attachment || -note",
+            "itemType": "-attachment",
         }
         if start:
             params["start"] = start
         resp = self._get(
-            f"/users/0/collections/{collection_key}/items",
+            f"/users/0/collections/{collection_key}/items/top",
             params=params,
         )
         return [_format_summary(item) for item in resp.json()]
@@ -225,6 +232,27 @@ class LocalClient:
             if os.path.exists(candidate):
                 return candidate
         return None
+
+
+def _scan_for_doi(
+    fetch_page: Callable[[str | None, int, int], tuple[list[dict], int | None]], doi: str
+) -> list[dict]:
+    """Page through top-level items and return those whose DOI equals ``doi``."""
+    from zotero_mcp.web_client import _DEDUP_PAGE_SIZE, _dedup_record, _normalize_doi
+
+    wanted = _normalize_doi(doi)
+    found: list[dict] = []
+    start = 0
+    while True:
+        page, total = fetch_page(None, start, _DEDUP_PAGE_SIZE)
+        found += [
+            _format_summary(raw)
+            for raw in page
+            if _dedup_record(raw.get("data", raw))["doi"] == wanted
+        ]
+        start += len(page)
+        if not page or (start >= total if total is not None else len(page) < _DEDUP_PAGE_SIZE):
+            return found
 
 
 def _format_summary(item: dict) -> dict:

@@ -16,6 +16,10 @@ logger = logging.getLogger(__name__)
 
 S2_BASE = "https://api.semanticscholar.org"
 TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+# Waits before each retry of a 429. The keyless limit is shared by everyone, so
+# one short retry often lands in the same busy window.
+_RETRY_WAITS = (5.0, 10.0, 15.0)
+_MAX_WAIT = 20.0
 
 
 def _parse_retry_after(value: str | None, fallback: float) -> float:
@@ -53,6 +57,8 @@ class SemanticScholarClient:
             headers=headers,
             timeout=TIMEOUT,
         )
+        #: Set once S2 answers 403 to a keyed request; later requests go keyless.
+        self.key_rejected = False
 
     def close(self) -> None:
         """Close the pooled HTTP client (ZOT-38).
@@ -60,6 +66,23 @@ class SemanticScholarClient:
         Idempotent; called from server.py's ``_cleanup_clients`` atexit handler.
         """
         self._client.close()
+
+    def _post(self, path: str, **kwargs) -> httpx.Response:
+        """POST, retrying a 429 and dropping an API key that S2 rejects."""
+        for wait in (*_RETRY_WAITS, None):
+            resp = self._client.post(path, **kwargs)
+            if resp.status_code == 403 and "x-api-key" in self._client.headers:
+                self.key_rejected = True
+                del self._client.headers["x-api-key"]
+                logger.warning(
+                    "Semantic Scholar rejected SEMANTIC_SCHOLAR_API_KEY (HTTP 403); "
+                    "continuing without a key. Replace the key and restart the server."
+                )
+                resp = self._client.post(path, **kwargs)
+            if resp.status_code != 429 or wait is None:
+                break
+            time.sleep(min(_parse_retry_after(resp.headers.get("Retry-After"), wait), _MAX_WAIT))
+        return resp
 
     def get_recommendations(self, seed_dois: list[str], limit: int = 10) -> list[dict]:
         """Get paper recommendations based on seed papers.
@@ -82,25 +105,11 @@ class SemanticScholarClient:
         """
         paper_ids = [f"DOI:{doi}" for doi in seed_dois[:50]]
 
-        resp = self._client.post(
+        resp = self._post(
             "/recommendations/v1/papers/",
             json={"positivePaperIds": paper_ids, "negativePaperIds": []},
-            params={
-                "limit": min(limit, 50),
-                "fields": "title,year,authors,externalIds",
-            },
+            params={"limit": min(limit, 50), "fields": "title,year,authors,externalIds"},
         )
-        if resp.status_code == 429:
-            retry_after = _parse_retry_after(resp.headers.get("Retry-After"), 5.0)
-            time.sleep(min(retry_after, 10))
-            resp = self._client.post(
-                "/recommendations/v1/papers/",
-                json={"positivePaperIds": paper_ids, "negativePaperIds": []},
-                params={
-                    "limit": min(limit, 50),
-                    "fields": "title,year,authors,externalIds",
-                },
-            )
         resp.raise_for_status()
         papers = resp.json().get("recommendedPapers", [])
         return [self._format_paper(p) for p in papers]
