@@ -35,7 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Searches and collection listings leave out attachments.** Zotero ignored the
   combined filter used before. Standalone notes are still listed.
 - **Linked attachments show their file name** instead of a blank.
-- **Semantic Scholar limits.** A busy response is retried three times over 30
+- **Semantic Scholar limits.** Requests are held to one per second, shared with
+  other copies of this server and with academic-research-mcp. (`s2_pacing.py`) A busy response is retried three times over 30
   seconds, a rejected key is dropped in favour of keyless requests, and
   `server_status` reports the key as set, not set or rejected. Errors now name
   the service that failed instead of always blaming the Zotero API.

@@ -317,7 +317,7 @@ pip install "zotero-mcp-plus[graph]"
 
 Adds networkx, numpy, and scipy for `build_index(type='graph')`, `query_knowledge_graph`, `query_authors`, and `export_knowledge_graph`. `find_related_papers` works without it (uses Semantic Scholar API directly).
 
-Optionally set `SEMANTIC_SCHOLAR_API_KEY` for improved rate limits.
+Optionally set `SEMANTIC_SCHOLAR_API_KEY` for your own quota of one request per second. Every copy of this server, and academic-research-mcp, shares that limit through `~/.cache/semantic-scholar/next-request`.
 
 ### 6. Install full-text search support (optional)
 

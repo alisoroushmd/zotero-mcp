@@ -12,6 +12,8 @@ import time
 
 import httpx
 
+from zotero_mcp import s2_pacing
+
 logger = logging.getLogger(__name__)
 
 S2_BASE = "https://api.semanticscholar.org"
@@ -56,6 +58,7 @@ class SemanticScholarClient:
             base_url=S2_BASE,
             headers=headers,
             timeout=TIMEOUT,
+            event_hooks={"request": [lambda _request: s2_pacing.pace()]},
         )
         #: Set once S2 answers 403 to a keyed request; later requests go keyless.
         self.key_rejected = False
