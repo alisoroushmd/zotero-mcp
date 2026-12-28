@@ -1,5 +1,6 @@
 """Tests for SemanticScholarClient — paper recommendations via S2 API."""
 
+import json
 from unittest.mock import patch
 
 import httpx
@@ -155,3 +156,15 @@ def test_format_paper_truncates_authors():
     client = SemanticScholarClient()
     results = client.get_recommendations(["10.1/seed"])
     assert "et al." in results[0]["authors"]
+
+
+@respx.mock
+def test_seeds_are_sent_as_prefixed_strings():
+    """S2 rejects objects with 400 "No positive paper examples given"."""
+    route = respx.post(url__regex=r".*/recommendations/v1/papers/.*").mock(
+        return_value=httpx.Response(200, json={"recommendedPapers": []})
+    )
+    SemanticScholarClient().get_recommendations(["10.1055/a-0808-3186"])
+    assert json.loads(route.calls.last.request.content)["positivePaperIds"] == [
+        "DOI:10.1055/a-0808-3186"
+    ]

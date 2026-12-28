@@ -27,6 +27,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`find_related_papers` always failed.** Seed papers were sent to Semantic
+  Scholar in the wrong format, so it answered 400. They are now sent as
+  `DOI:` strings. (`semantic_scholar_client.py`)
+
 - **Seven metadata and PDF defects found while adding four papers on
   2026-12-28.** (`web_client.py`, `server.py`, `tests/test_item_metadata.py`,
   `tests/test_server.py`)

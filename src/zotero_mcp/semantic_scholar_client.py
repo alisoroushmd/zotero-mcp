@@ -80,7 +80,7 @@ class SemanticScholarClient:
                 from "no recommendations"; they now propagate so the server's
                 ``_handle_tool_errors`` can surface a structured error.
         """
-        paper_ids = [{"doi": doi} for doi in seed_dois[:50]]
+        paper_ids = [f"DOI:{doi}" for doi in seed_dois[:50]]
 
         resp = self._client.post(
             "/recommendations/v1/papers/",
