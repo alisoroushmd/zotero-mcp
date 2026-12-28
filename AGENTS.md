@@ -151,4 +151,4 @@ MCP tools run synchronously in the LLM's request loop — every millisecond of t
 - **`_cap_list` / bounded KG outputs**: `query_knowledge_graph` (clusters/timeline/topic_evolution) and `query_authors` (clusters) wrap large lists in `{items, count, total, truncated}` via `server._cap_list()` to protect the context window
 - **`_parse_dict_param`**: the dict analogue of `_parse_list_param` — `update_item.fields` tolerates a JSON-string object from clients that send object args as strings
 - **Return-shape note**: `get_notes` and `get_item_attachments` return `{items, count}` (not bare lists). `get_pdf_content` returns a `content_source` discriminator (pmc/local_pdf/web_pdf/free_pdf_*/extracted_text/not_found)
-- **fastmcp pinned `>=3.2,<4`**: capped to the tested major; bump only after testing the next major. CI builds the wheel and smoke-tests it in a clean venv (base + extras) and asserts pyproject==manifest==tag versions
+- **fastmcp pinned `>=4.2,<5`**: capped to the tested major; bump only after testing the next major. CI builds the wheel and smoke-tests it in a clean venv (base + extras) and asserts pyproject==manifest==tag versions

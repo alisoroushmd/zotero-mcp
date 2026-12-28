@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **FastMCP 4.** The server now runs on `fastmcp>=4.2,<5`, built on MCP SDK 2.
+  It adds the 2026-07-28 protocol and still serves older clients. Tools and
+  results are unchanged. (`pyproject.toml`, `uv.lock`, tests)
+
 - **Tool results and failures follow MCP conventions.** (`tool_contract.py`,
   `server.py`, `tests/test_tool_contract.py`)
   - A failed call is now flagged with `isError`. It used to look like a

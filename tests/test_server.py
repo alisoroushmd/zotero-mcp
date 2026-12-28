@@ -438,8 +438,8 @@ def test_manage_tags_annotated_destructive():
 
     tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
     annotations = tools["manage_tags"].annotations
-    assert annotations.destructiveHint is True
-    assert annotations.readOnlyHint is False
+    assert annotations.destructive_hint is True
+    assert annotations.read_only_hint is False
 
 
 # -- batch key cap (ZOT-42) --

@@ -22,14 +22,14 @@ async def _call(name, arguments=None):
 async def test_every_tool_is_titled_described_and_known_to_server_status():
     async with Client(server.mcp) as client:
         tools = await client.list_tools()
-        assert client.initialize_result.serverInfo.version == version("zotero-mcp-plus")
+        assert client.server_info.version == version("zotero-mcp-plus")
     for tool in tools:
         assert tool.title and tool.annotations
-        for name, schema in tool.inputSchema.get("properties", {}).items():
+        for name, schema in tool.input_schema.get("properties", {}).items():
             assert schema.get("description"), f"{tool.name}.{name}"
     hints = {t.name: t.annotations for t in tools}
     for name in OVERWRITES_A_LOCAL_FILE:
-        assert hints[name].destructiveHint and not hints[name].readOnlyHint
+        assert hints[name].destructive_hint and not hints[name].read_only_hint
     assert set(hints) == set(capabilities.TOOL_MODES)
 
 
