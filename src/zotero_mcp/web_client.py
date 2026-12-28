@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import ipaddress
 import logging
 import math
@@ -71,6 +72,8 @@ def _validate_url(url: str) -> None:
 WEB_BASE = "https://api.zotero.org"
 TRANSLATE_URL = "https://translate.zotero.org/search"
 TRANSLATE_WEB_URL = "https://translate.zotero.org/web"
+DATACITE_URL = "https://api.datacite.org/dois"
+ARXIV_API_URL = "https://export.arxiv.org/api/query"
 TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 
 
@@ -150,6 +153,42 @@ def _extract_arxiv_id(doi: str) -> str:
     """Return the arXiv identifier if doi is an arXiv DOI, else ''."""
     m = _ARXIV_DOI_RE.match(doi.strip())
     return m.group(1) if m else ""
+
+
+_ARXIV_ID = r"(?P<id>\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?"
+_ARXIV_INPUT_RES = (
+    re.compile(
+        rf"^https?://(?:[\w-]+\.)?arxiv\.org/(?:abs|pdf|html|format)/{_ARXIV_ID}"
+        r"(?:\.pdf)?/?(?:[?#].*)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"^(?:(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.48550/arxiv\.|arxiv:\s*){_ARXIV_ID}$",
+        re.IGNORECASE,
+    ),
+    # A bare new-style ID. PMIDs never contain a dot, so this is unambiguous.
+    re.compile(r"^(?P<id>\d{4}\.\d{4,5})(?:v\d+)?$"),
+)
+
+
+def _parse_arxiv_id(value: str) -> str:
+    """Return the versionless arXiv ID named by a link, DOI, or ID, else ''.
+
+    Args:
+        value: An arxiv.org URL, an arXiv DOI (bare or as a doi.org URL),
+            ``arXiv:2504.05278``, or a bare new-style ID.
+    """
+    for pattern in _ARXIV_INPUT_RES:
+        match = pattern.match((value or "").strip())
+        if match:
+            return match.group("id")
+    return ""
+
+
+def _split_name(name: str) -> dict:
+    """Split a display name on its last space into a Zotero author."""
+    first, _, last = name.strip().rpartition(" ")
+    return {"creatorType": "author", "firstName": first, "lastName": last}
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +530,9 @@ def _parse_medline_date(text: str) -> str:
 _ENRICHABLE_FIELDS = (
     "date",
     "publicationTitle",
+    "journalAbbreviation",
+    "PMID",
+    "PMCID",
     "repository",
     "volume",
     "issue",
@@ -502,31 +544,127 @@ _ENRICHABLE_FIELDS = (
     "url",
 )
 
-#: Journal-only fields that must not be copied onto a preprint item.
-_PREPRINT_INCOMPATIBLE_FIELDS = frozenset({"publicationTitle", "volume", "issue", "pages", "ISSN"})
+#: Fields the Zotero schema defines on journalArticle alone.
+_JOURNAL_ONLY_FIELDS = frozenset({"journalAbbreviation", "PMID", "PMCID"})
+
+#: Fields a preprint does not have; the API rejects an item that carries them.
+_PREPRINT_INCOMPATIBLE_FIELDS = _JOURNAL_ONLY_FIELDS | {
+    "publicationTitle",
+    "publisher",
+    "volume",
+    "issue",
+    "pages",
+    "ISSN",
+}
+
+_EXTRA_PUBMED_ID_RE = re.compile(r"^(PMID|PMCID):[ \t]*(\S+)[ \t]*(?:\n|$)", re.MULTILINE)
+_EXTRA_CITATION_KEY_RE = re.compile(r"^(Citation Key:[ \t]*).*$", re.IGNORECASE | re.MULTILINE)
 
 #: Container-name fields normalized by :func:`_normalize_metadata`.
 _CONTAINER_FIELDS = ("publicationTitle", "bookTitle", "proceedingsTitle")
 
+#: Text fields in which a source may leave HTML entities. URLs are excluded:
+#: "&lt;" can be a legitimate part of a query string.
+_ENTITY_FIELDS = (*_CONTAINER_FIELDS, "title", "abstractNote", "publisher", "series")
+
+#: An entity that ends in a semicolon. ``html.unescape`` alone also rewrites
+#: bare names, turning "&copy 2026" into "\u00a9 2026".
+_HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+
+#: Item types on which Zotero names the publisher field differently; the API
+#: rejects "publisher" on them. From Zotero's base field mappings (2026-12-28).
+#: Preprint is absent on purpose: its counterpart, repository, is the server
+#: ("medRxiv"), which is not what sources list as the publisher.
+_PUBLISHER_FIELDS = {
+    "audioRecording": "label",
+    "computerProgram": "company",
+    "dataset": "repository",
+    "film": "distributor",
+    "manuscript": "institution",
+    "radioBroadcast": "network",
+    "report": "institution",
+    "thesis": "university",
+    "tvBroadcast": "network",
+    "videoRecording": "studio",
+}
+
+
+def _decode_entities(text: str) -> str:
+    """Decode HTML entities, including the double-escaped ones CrossRef returns."""
+    for _ in range(2):
+        text = _HTML_ENTITY_RE.sub(lambda m: html.unescape(m.group(0)), text)
+    return text
+
+
+def _decode_metadata_entities(metadata: dict) -> None:
+    """Decode HTML entities in an item's text fields and creator names, in place."""
+    for field in _ENTITY_FIELDS:
+        if isinstance(metadata.get(field), str):
+            metadata[field] = _decode_entities(metadata[field])
+    for creator in metadata.get("creators") or []:
+        for part in ("firstName", "lastName", "name"):
+            if isinstance(creator.get(part), str):
+                creator[part] = _decode_entities(creator[part])
+
+
+def _map_publisher_field(metadata: dict) -> None:
+    """Move ``publisher`` to the name the item type uses, keeping any value there."""
+    field = _PUBLISHER_FIELDS.get(metadata.get("itemType", ""))
+    if field and "publisher" in metadata:
+        publisher = metadata.pop("publisher")
+        if publisher and not metadata.get(field):
+            metadata[field] = publisher
+
+
+def _fill_preprint_fields(metadata: dict) -> None:
+    """Infer a preprint's repository and arXiv archive ID in place, if absent."""
+    doi = metadata.get("DOI", "") or ""
+    url = metadata.get("url", "") or ""
+    if not metadata.get("repository"):
+        repository = _infer_repository(doi=doi, url=url)
+        if repository:
+            metadata["repository"] = _normalize_publication_title(repository)
+    arxiv_id = _parse_arxiv_id(doi) or _parse_arxiv_id(url)
+    if arxiv_id and not metadata.get("archiveID"):
+        metadata["archiveID"] = f"arXiv:{arxiv_id}"
+
+
+def _promote_pubmed_ids(metadata: dict) -> None:
+    """Move ``PMID:``/``PMCID:`` lines from Extra to a journal article's own fields."""
+    extra = metadata.get("extra") or ""
+    found = dict(_EXTRA_PUBMED_ID_RE.findall(extra))
+    if not found:
+        return
+    for field, value in found.items():
+        metadata[field] = metadata.get(field) or value
+    remaining = _EXTRA_PUBMED_ID_RE.sub("", extra).strip()
+    if remaining:
+        metadata["extra"] = remaining
+    else:
+        del metadata["extra"]
+
 
 def _normalize_metadata(metadata: dict) -> dict:
-    """Normalize a resolved item dict in place (container name + repository).
+    """Normalize a resolved item dict in place (entities, container name, type-specific fields).
 
     Applies to whichever source answered, including the translation server, so
     the same work is spelled identically regardless of the resolution path.
     """
     if not isinstance(metadata, dict):
         return metadata
+    _decode_metadata_entities(metadata)
+    _map_publisher_field(metadata)
     for field in _CONTAINER_FIELDS:
         value = metadata.get(field)
         if isinstance(value, str) and value.strip():
             metadata[field] = _normalize_publication_title(value)
-    if metadata.get("itemType") == "preprint" and not metadata.get("repository"):
-        repository = _infer_repository(
-            doi=metadata.get("DOI", "") or "", url=metadata.get("url", "") or ""
-        )
-        if repository:
-            metadata["repository"] = _normalize_publication_title(repository)
+    item_type = metadata.get("itemType")
+    if item_type == "preprint":
+        _fill_preprint_fields(metadata)
+        for field in _PREPRINT_INCOMPATIBLE_FIELDS:
+            metadata.pop(field, None)
+    elif item_type == "journalArticle":
+        _promote_pubmed_ids(metadata)
     return metadata
 
 
@@ -833,6 +971,8 @@ class WebClient:
             timeout=TIMEOUT,
         )
         self._translate_client = httpx.Client(timeout=TIMEOUT)
+        # DataCite and arXiv lookups; no mailto, neither service asks for one.
+        self._arxiv_client = httpx.Client(headers={"User-Agent": _UA_PRODUCT}, timeout=TIMEOUT)
         self._pubmed_client = httpx.Client(
             base_url="https://eutils.ncbi.nlm.nih.gov/entrez/eutils",
             timeout=TIMEOUT,
@@ -852,7 +992,12 @@ class WebClient:
         Idempotent: ``httpx.Client.close()`` is safe to call more than once.
         Called from an ``atexit`` handler in server.py for clean shutdown.
         """
-        for client in (self._web_client, self._translate_client, self._pubmed_client):
+        for client in (
+            self._web_client,
+            self._translate_client,
+            self._arxiv_client,
+            self._pubmed_client,
+        ):
             try:
                 client.close()
             except Exception:  # pragma: no cover — best-effort cleanup
@@ -1467,14 +1612,23 @@ class WebClient:
     def _resolve_identifier(self, identifier: str) -> dict:
         """Resolve PMID/DOI/URL to Zotero item metadata.
 
-        Tries in order: Zotero translation server, PubMed efetch,
-        CrossRef. Each fallback handles different identifier types
-        and produces progressively less rich metadata.
+        An arXiv identifier goes to DataCite first: arXiv registers its DOIs
+        there, so CrossRef never has them. Everything else tries, in order,
+        the Zotero translation server, PubMed efetch, and CrossRef. Each
+        fallback handles different identifier types and produces
+        progressively less rich metadata.
 
         Whichever source answers first, a sparse result is backfilled from at
         most one further source (see :meth:`_enrich_metadata`), and the merged
         result is normalized via :func:`_normalize_metadata`.
         """
+        arxiv_id = _parse_arxiv_id(identifier)
+        if arxiv_id:
+            metadata = self._resolve_via_arxiv(arxiv_id)
+            if metadata:
+                return _normalize_metadata(metadata)
+            identifier = f"10.48550/arXiv.{arxiv_id}"
+
         # Try Zotero translation server first (handles everything)
         try:
             resp = self._translate_client.post(
@@ -1584,9 +1738,13 @@ class WebClient:
         Returns:
             The names of the fields that were filled.
         """
-        skip = (
-            _PREPRINT_INCOMPATIBLE_FIELDS if metadata.get("itemType") == "preprint" else frozenset()
-        )
+        item_type = metadata.get("itemType")
+        if item_type == "preprint":
+            skip = _PREPRINT_INCOMPATIBLE_FIELDS
+        elif item_type == "journalArticle":
+            skip = frozenset()
+        else:
+            skip = _JOURNAL_ONLY_FIELDS
         filled: list[str] = []
         for field in _ENRICHABLE_FIELDS:
             value = extra.get(field)
@@ -1603,6 +1761,95 @@ class WebClient:
                 metadata[field] = value
                 filled.append(field)
         return filled
+
+    def _resolve_via_arxiv(self, arxiv_id: str) -> dict | None:
+        """Resolve an arXiv ID to preprint metadata.
+
+        DataCite answers first because its records split family and given names.
+        arXiv's own API covers papers too new to have a DataCite record.
+
+        Args:
+            arxiv_id: Versionless arXiv ID, e.g. ``2504.05278``.
+
+        Returns:
+            Zotero preprint metadata, or None if neither service knows the ID.
+        """
+        doi = f"10.48550/arXiv.{arxiv_id}"
+        for source, url, params, parse in (
+            ("DataCite", f"{DATACITE_URL}/{doi}", None, self._parse_datacite_arxiv),
+            ("arXiv", ARXIV_API_URL, {"id_list": arxiv_id}, self._parse_arxiv_feed),
+        ):
+            try:
+                resp = _retry_request(
+                    lambda u=url, p=params: self._arxiv_client.get(u, params=p), max_attempts=2
+                )
+                resp.raise_for_status()
+                found = parse(resp)
+            except Exception as exc:
+                logger.warning("%s lookup failed for arXiv %s: %s", source, arxiv_id, exc)
+                continue
+            if found and found["title"]:
+                return {
+                    "itemType": "preprint",
+                    **{k: v for k, v in found.items() if v},
+                    "DOI": doi,
+                    "url": f"https://arxiv.org/abs/{arxiv_id}",
+                    "repository": "arXiv",
+                    "archiveID": f"arXiv:{arxiv_id}",
+                }
+        return None
+
+    @staticmethod
+    def _parse_datacite_arxiv(resp: httpx.Response) -> dict:
+        """Extract title, creators, abstract, and v1 date from a DataCite record."""
+        record = resp.json()["data"]["attributes"]
+        creators = []
+        for creator in record.get("creators") or []:
+            if creator.get("familyName"):
+                creators.append(
+                    {
+                        "creatorType": "author",
+                        "firstName": creator.get("givenName") or "",
+                        "lastName": creator["familyName"],
+                    }
+                )
+            elif creator.get("name"):
+                creators.append({"creatorType": "author", "name": creator["name"]})
+        submitted = [
+            d["date"] for d in record.get("dates") or [] if d.get("dateType") == "Submitted"
+        ]
+        abstract = next(
+            (
+                d.get("description") or ""
+                for d in record.get("descriptions") or []
+                if d.get("descriptionType") == "Abstract"
+            ),
+            "",
+        )
+        titles = record.get("titles") or [{}]
+        return {
+            "title": " ".join((titles[0].get("title") or "").split()),
+            "creators": creators,
+            "abstractNote": " ".join(abstract.split()),
+            "date": min(submitted)[:10] if submitted else str(record.get("publicationYear") or ""),
+        }
+
+    @staticmethod
+    def _parse_arxiv_feed(resp: httpx.Response) -> dict | None:
+        """Extract title, creators, abstract, and v1 date from an arXiv API feed."""
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        entry = ElementTree.fromstring(resp.text).find("a:entry", ns)
+        # An unknown ID comes back as HTTP 200 with an "Error" entry.
+        if entry is None or "/api/errors" in entry.findtext("a:id", "", ns):
+            return None
+        return {
+            "title": " ".join(entry.findtext("a:title", "", ns).split()),
+            "creators": [
+                _split_name(name.text) for name in entry.findall("a:author/a:name", ns) if name.text
+            ],
+            "abstractNote": " ".join(entry.findtext("a:summary", "", ns).split()),
+            "date": entry.findtext("a:published", "", ns)[:10],
+        }
 
     def _resolve_via_pubmed(self, identifier: str) -> dict | None:
         """Resolve PMID or DOI via PubMed efetch XML.
@@ -1657,7 +1904,8 @@ class WebClient:
 
         Args:
             xml_text: Raw XML from efetch.
-            pmid: The PubMed ID (for the extra field).
+            pmid: The PubMed ID. Stored, with the PMCID, in the native fields
+                of a journalArticle and in Extra for every other item type.
 
         Returns:
             Zotero item dict with abstractNote, or None on parse failure.
@@ -1704,8 +1952,13 @@ class WebClient:
             for author in author_list.findall("Author"):
                 last = author.findtext("LastName", "")
                 first = author.findtext("ForeName", "")
+                group_el = author.find("CollectiveName")
                 if last:
                     creators.append({"creatorType": "author", "lastName": last, "firstName": first})
+                elif group_el is not None:
+                    group = " ".join("".join(group_el.itertext()).split()).rstrip(".")
+                    if group:
+                        creators.append({"creatorType": "author", "name": group})
 
         # Journal
         journal_el = art.find("Journal")
@@ -1739,14 +1992,19 @@ class WebClient:
 
         pages = art.findtext("Pagination/MedlinePgn", "")
 
-        # DOI
-        doi = ""
-        article_data = article.find("PubmedData")
-        if article_data is not None:
-            for aid in article_data.findall(".//ArticleId"):
-                if aid.get("IdType") == "doi":
-                    doi = aid.text or ""
-                    break
+        # NLM abbreviation, without periods ("Clin Gastroenterol Hepatol")
+        abbreviation = medline.findtext("MedlineJournalInfo/MedlineTA", "") or art.findtext(
+            "Journal/ISOAbbreviation", ""
+        ).replace(".", "")
+
+        # The article's own IDs. A deeper search would also match the IDs of
+        # the papers in its ReferenceList.
+        ids = {
+            aid.get("IdType"): (aid.text or "").strip()
+            for aid in article.findall("PubmedData/ArticleIdList/ArticleId")
+        }
+        doi = ids.get("doi", "")
+        pmcid = ids.get("pmc", "")
 
         # Publication types -> Zotero item type
         item_type = "journalArticle"
@@ -1770,8 +2028,12 @@ class WebClient:
             "issue": issue,
             "pages": pages,
             "ISSN": issn,
-            "extra": f"PMID: {pmid}",
         }
+        if item_type == "journalArticle":
+            native = {"PMID": pmid, "PMCID": pmcid, "journalAbbreviation": abbreviation}
+            result.update({field: value for field, value in native.items() if value})
+        else:
+            result["extra"] = f"PMID: {pmid}" + (f"\nPMCID: {pmcid}" if pmcid else "")
         if abstract:
             result["abstractNote"] = abstract
 
@@ -1851,6 +2113,8 @@ class WebClient:
             first = author.get("given", "")
             if last:
                 creators.append({"creatorType": "author", "lastName": last, "firstName": first})
+            elif author.get("name"):  # a group author
+                creators.append({"creatorType": "author", "name": author["name"]})
 
         # Date -- pick the most complete of issued/published-print/
         # published-online/created rather than the first one that exists
@@ -1889,7 +2153,11 @@ class WebClient:
 
         if publication_title:
             if item_type == "bookSection":
-                result["bookTitle"] = publication_title
+                # A chapter in a series lists the series first, then the book:
+                # ["Lecture Notes in Computer Science", "MICCAI 2023"].
+                result["bookTitle"] = _normalize_publication_title(container[-1])
+                if len(container) > 1:
+                    result["series"] = publication_title
             elif item_type == "conferencePaper":
                 result["proceedingsTitle"] = publication_title
             else:
@@ -1920,9 +2188,9 @@ class WebClient:
     ) -> dict:
         """Create a Zotero item from a URL.
 
-        Tries Zotero's translation server /web endpoint to scrape metadata.
-        Falls back to identifier resolution if a DOI can be extracted from
-        the URL, then to a basic webpage item.
+        An arXiv link is resolved directly. Otherwise tries Zotero's translation
+        server /web endpoint to scrape metadata, then identifier resolution if
+        a DOI can be extracted from the URL, then a basic webpage item.
 
         Args:
             url: Web URL (FDA page, preprint, dataset documentation, etc.).
@@ -1931,7 +2199,13 @@ class WebClient:
             tags: Optional tag strings to add.
 
         Returns:
-            Dict with "key" and "title".
+            Dict with "key" and "title". A bare webpage item also carries
+            ``metadata_resolved: False`` and a warning.
+
+        Raises:
+            RuntimeError: If the URL names a paper (it contains a DOI or arXiv
+                ID) but no metadata was found and no title was given. A webpage
+                item titled with the URL would look like a successful save.
         """
         from datetime import date
 
@@ -1941,23 +2215,26 @@ class WebClient:
         # (the pooled client is process-wide) (ZOT-26 review).
         self._dedup_check_failed = False
 
-        metadata = None
+        arxiv_id = _parse_arxiv_id(url)
+        metadata = self._resolve_via_arxiv(arxiv_id) if arxiv_id else None
 
         # Try translation server /web endpoint (scrapes the page)
-        try:
-            resp = self._translate_client.post(
-                TRANSLATE_WEB_URL,
-                content=url,
-                headers={"Content-Type": "text/plain"},
-            )
-            resp.raise_for_status()
-            items = resp.json()
-            if items and len(items) > 0:
-                metadata = items[0]
-        except Exception as exc:
-            logger.warning("Translation server /web failed for %s: %s", url, exc)
+        if not metadata:
+            try:
+                resp = self._translate_client.post(
+                    TRANSLATE_WEB_URL,
+                    content=url,
+                    headers={"Content-Type": "text/plain"},
+                )
+                resp.raise_for_status()
+                items = resp.json()
+                if items and len(items) > 0:
+                    metadata = items[0]
+            except Exception as exc:
+                logger.warning("Translation server /web failed for %s: %s", url, exc)
 
         # Fallback: try to extract a DOI from the URL and resolve it
+        extracted_doi = ""
         if not metadata:
             extracted_doi = self._extract_doi_from_url(url)
             if extracted_doi:
@@ -1969,7 +2246,13 @@ class WebClient:
                     pass
 
         # Final fallback: bare webpage item
+        resolved = bool(metadata)
         if not metadata:
+            if extracted_doi and not title:
+                raise RuntimeError(
+                    f"No metadata found for {extracted_doi} (from {url}). Nothing was "
+                    "saved. Retry later, or use create_item_manual with the paper's details."
+                )
             metadata = {
                 "itemType": "webpage",
                 "title": title or url,
@@ -2008,14 +2291,19 @@ class WebClient:
 
         key = self._extract_created_key(resp.json())
         logger.info("Created item %s from URL %s", key, url)
-        return self._with_dedup_warning(
-            {
-                "key": key,
-                "title": metadata.get("title", ""),
-                "item_type": metadata.get("itemType", "webpage"),
-                "note": "Item created on Zotero web. Sync Zotero desktop to see it locally.",
-            }
-        )
+        result = {
+            "key": key,
+            "title": metadata.get("title", ""),
+            "item_type": metadata.get("itemType", "webpage"),
+            "note": "Item created on Zotero web. Sync Zotero desktop to see it locally.",
+        }
+        if not resolved:
+            result["metadata_resolved"] = False
+            result["warning"] = (
+                "No metadata was found for this URL. The item is a bare webpage "
+                "entry with no authors or date; complete it with update_item."
+            )
+        return self._with_dedup_warning(result)
 
     @staticmethod
     def _extract_doi_from_url(url: str) -> str:
@@ -2035,10 +2323,10 @@ class WebClient:
         if match:
             return match.group(1)
 
-        # arXiv abstract pages -> arXiv DOI
-        match = re.search(r"arxiv\.org/abs/(\d{4}\.\d{4,})", url)
-        if match:
-            return f"10.48550/arXiv.{match.group(1)}"
+        # arXiv abstract, PDF, and HTML pages -> arXiv DOI
+        arxiv_id = _parse_arxiv_id(url)
+        if arxiv_id:
+            return f"10.48550/arXiv.{arxiv_id}"
 
         # bioRxiv / medRxiv
         match = re.search(r"(?:bio|med)rxiv\.org/content/(10\.1101/[^\s?#/]+)", url)
@@ -2064,6 +2352,8 @@ class WebClient:
         extra: str = "",
         collection_keys: list[str] | None = None,
         tags: list[str] | None = None,
+        repository: str = "",
+        archive_id: str = "",
     ) -> dict:
         """Create a Zotero item with manually provided metadata.
 
@@ -2082,11 +2372,17 @@ class WebClient:
             volume: Volume number.
             issue: Issue number.
             pages: Page range.
-            publisher: Publisher or issuing organization.
+            publisher: Publisher or issuing organization. Stored under the
+                item type's own field, e.g. institution on a report and
+                university on a thesis.
             abstract: Abstract or summary.
             extra: Extra field (for PMID, document numbers, etc.).
             collection_keys: Optional collection keys to assign.
             tags: Optional tag strings to add.
+            repository: Preprint server (preprint only). Inferred from the DOI
+                or URL for known servers when omitted.
+            archive_id: Preprint archive ID, e.g. "arXiv:2504.05278" (preprint
+                only). Inferred for arXiv when omitted.
 
         Returns:
             Dict with "key" and "title".
@@ -2110,10 +2406,15 @@ class WebClient:
             "publisher": publisher,
             "abstractNote": abstract,
             "extra": extra,
+            "repository": repository,
+            "archiveID": archive_id,
         }
         for zotero_field, value in field_mapping.items():
             if value:
                 metadata[zotero_field] = value
+        _map_publisher_field(metadata)
+        if item_type == "preprint":
+            _fill_preprint_fields(metadata)
 
         # Check for duplicates: DOI first, then title similarity
         if doi:
@@ -2416,7 +2717,9 @@ class WebClient:
         Uses read-modify-write with the Web API item version for optimistic
         locking. On HTTP 412 the item is re-read from the Web API and the same
         field values are re-applied once (``_patch_item_rmw``); only the named
-        fields are written, so concurrent edits to other fields survive.
+        fields are written, so concurrent edits to other fields survive. The
+        one exception: a new ``citationKey`` also replaces the value of an
+        existing ``Citation Key:`` line in Extra, so the two cannot diverge.
 
         Args:
             item_key: Zotero item key.
@@ -2429,7 +2732,19 @@ class WebClient:
         Raises:
             ItemVersionConflictError: (a RuntimeError) if the retry also 412s.
         """
-        outcome = self._patch_item_rmw(item_key, lambda _item: dict(fields))
+
+        def _build(item: dict) -> dict:
+            patch = dict(fields)
+            if "citationKey" in patch:
+                extra = patch.get("extra", item.get("extra")) or ""
+                synced = _EXTRA_CITATION_KEY_RE.sub(
+                    lambda m: f"{m.group(1)}{patch['citationKey']}", extra
+                )
+                if synced != extra:
+                    patch["extra"] = synced
+            return patch
+
+        outcome = self._patch_item_rmw(item_key, _build)
         logger.info("Updated item %s to version %s", item_key, outcome["version"])
         return {"key": item_key, "version": outcome["version"], "attempts": outcome["attempts"]}
 
@@ -2781,6 +3096,7 @@ class WebClient:
         pdf_bytes: bytes | None = None
         filename: str = ""
         source: str = ""
+        blocked_urls: list[str] = []
 
         if pdf_path:
             # User-provided PDF
@@ -2800,17 +3116,31 @@ class WebClient:
                 except Exception as exc:
                     logger.warning("Local DOI read failed for %s: %s", parent_key, exc)
 
+            if not doi:
+                # A just-created item is not in the desktop copy yet.
+                try:
+                    doi = self._read_item(parent_key).get("DOI", "")
+                except Exception as exc:
+                    logger.warning("Cloud DOI read failed for %s: %s", parent_key, exc)
+
             if doi:
-                pdf_bytes, filename, source = self._download_free_pdf(doi)
+                pdf_bytes, filename, source = self._download_free_pdf(doi, blocked_urls)
 
         if not pdf_bytes:
             doi_url = f"https://doi.org/{doi}" if doi else ""
+            found = (
+                "A free PDF is listed at the links in free_pdf_urls but could not "
+                "be downloaded automatically (the site may block scripts)."
+                if blocked_urls
+                else "No free PDF found."
+            )
             return {
                 "status": "not_found",
                 "parent_key": parent_key,
                 "doi_url": doi_url,
+                "free_pdf_urls": blocked_urls,
                 "message": (
-                    "No free PDF found. Try navigating to the paper in the "
+                    f"{found} Try navigating to the paper in the "
                     "user's browser (they may have institutional access), "
                     "find the PDF download link, and ask the user to approve "
                     "the download. Then call attach_pdf again with the "
@@ -3029,10 +3359,39 @@ class WebClient:
             "storage": "local",
         }
 
-    def _download_free_pdf(self, doi: str) -> tuple[bytes | None, str, str]:
+    @staticmethod
+    def _download_first_pdf(urls: list[str | None], blocked_urls: list[str]) -> bytes | None:
+        """Return the first URL's content that is a real PDF, trying at most five.
+
+        Args:
+            urls: Candidate PDF URLs; blanks, repeats, and already-failed URLs
+                are skipped.
+            blocked_urls: Receives each URL that did not yield a PDF.
+        """
+        for url in [u for u in dict.fromkeys(urls) if u and u not in blocked_urls][:5]:
+            try:
+                _validate_url(url)
+            except ValueError as exc:
+                logger.warning("Skipping unsafe PDF URL %s: %s", url, exc)
+                continue
+            resp = _fetch_pdf_with_retry(url)
+            if resp is not None and resp.status_code == 200 and _is_valid_pdf(resp.content):
+                return resp.content
+            blocked_urls.append(url)
+        return None
+
+    def _download_free_pdf(
+        self, doi: str, blocked_urls: list[str] | None = None
+    ) -> tuple[bytes | None, str, str]:
         """Try to find and download a free PDF for a DOI.
 
-        Tries in order: Unpaywall, PubMed Central, bioRxiv/medRxiv.
+        Tries in order: Unpaywall (every listed location), PubMed Central,
+        arXiv, bioRxiv/medRxiv, OpenAlex.
+
+        Args:
+            doi: DOI to look up.
+            blocked_urls: Optional list that receives the free-PDF URLs that
+                were found but did not yield a PDF.
 
         Returns:
             Tuple of (pdf_bytes, filename, source) or (None, "", "") if not found.
@@ -3040,6 +3399,8 @@ class WebClient:
         doi = doi.strip()
         if not doi:
             return None, "", ""
+        if blocked_urls is None:
+            blocked_urls = []
 
         safe_doi = doi.replace("/", "_").replace(".", "_")
 
@@ -3070,17 +3431,12 @@ class WebClient:
                     )
                 elif resp.status_code == 200:
                     data = resp.json()
-                    best_oa = data.get("best_oa_location", {})
-                    pdf_url = best_oa.get("url_for_pdf") if best_oa else None
-                    if pdf_url:
-                        _validate_url(pdf_url)
-                        pdf_resp = _fetch_pdf_with_retry(pdf_url)
-                        if (
-                            pdf_resp is not None
-                            and pdf_resp.status_code == 200
-                            and _is_valid_pdf(pdf_resp.content)
-                        ):
-                            return pdf_resp.content, f"{safe_doi}.pdf", "unpaywall"
+                    locations = [data.get("best_oa_location"), *(data.get("oa_locations") or [])]
+                    content = self._download_first_pdf(
+                        [loc.get("url_for_pdf") for loc in locations if loc], blocked_urls
+                    )
+                    if content:
+                        return content, f"{safe_doi}.pdf", "unpaywall"
             except Exception as exc:
                 logger.warning("Unpaywall PDF download failed for %s: %s", doi, exc)
 
@@ -3170,5 +3526,30 @@ class WebClient:
                         return pdf_resp.content, f"{safe_doi}.pdf", server
                 except Exception as exc:
                     logger.warning("%s PDF download failed for %s: %s", server, doi, exc)
+
+        # 5. Try OpenAlex, which lists some publisher PDFs Unpaywall lacks.
+        # Skipped for arXiv: step 3 already covered it, or declined on purpose
+        # because a published version exists.
+        if not arxiv_id:
+            try:
+                from zotero_mcp.config import get_config
+
+                api_key = get_config().openalex_api_key
+                resp = httpx.get(
+                    f"https://api.openalex.org/works/doi:{doi}",
+                    params={"select": "best_oa_location,locations"},
+                    headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+                    timeout=TIMEOUT,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    locations = [data.get("best_oa_location"), *(data.get("locations") or [])]
+                    content = self._download_first_pdf(
+                        [loc.get("pdf_url") for loc in locations if loc], blocked_urls
+                    )
+                    if content:
+                        return content, f"{safe_doi}.pdf", "openalex"
+            except Exception as exc:
+                logger.warning("OpenAlex PDF lookup failed for %s: %s", doi, exc)
 
         return None, "", ""

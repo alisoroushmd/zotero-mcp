@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, wait
 from datetime import UTC
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Annotated, Literal, TypeVar
 
 import httpx
@@ -22,6 +23,7 @@ from pydantic import Field
 from zotero_mcp.capabilities import check_capabilities, format_status
 from zotero_mcp.config import get_config
 from zotero_mcp.local_client import LocalClient
+from zotero_mcp.tool_contract import ToolContract
 from zotero_mcp.web_client import ItemVersionConflictError, WebClient, _is_preprint_doi
 
 if TYPE_CHECKING:
@@ -49,6 +51,8 @@ mcp = FastMCP(
         "Use the prompts (literature_audit, build_and_explore, add_and_verify, "
         "extract_entities) for guided multi-step workflows."
     ),
+    version=version("zotero-mcp-plus"),
+    middleware=[ToolContract()],
 )
 
 # Tool annotation presets (audit ZOT-03 / ZOT-04). readOnlyHint gates whether a
@@ -91,6 +95,13 @@ _DR = {
     "destructiveHint": True,
     "idempotentHint": False,
     "openWorldHint": True,
+}
+# Writes a local file and replaces whatever is already at that path.
+_DL = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": True,
+    "openWorldHint": False,
 }
 
 _local: LocalClient | None = None
@@ -633,6 +644,15 @@ def search_items(
 
     Returns a pagination envelope: items, count, offset, limit, has_more, and
     next_offset (pass it back as ``offset`` to page through large libraries).
+
+    Args:
+        query: Words to match in title, author, or tag. DOIs are not matched.
+        limit: Maximum items to return (default 25).
+        item_type: Zotero item type to keep, e.g. "journalArticle" or "book".
+        tag: Exact tag name to filter by.
+        offset: Number of items to skip; pass next_offset from the previous page.
+        response_format: "json" for structured data, or "markdown" for a readable
+            summary.
     """
     lim = _clamp_limit(limit)
     off = max(0, int(offset))
@@ -666,7 +686,15 @@ def get_item(
     response_format: Literal["json", "markdown"] = "json",
     source: Literal["auto", "web"] = "auto",
 ) -> str:
-    """Get full metadata or BibTeX for one item by its key."""
+    """Get full metadata or BibTeX for one item by its key.
+
+    Args:
+        item_key: Zotero item key (8 characters, e.g. "CV6898XT").
+        format: "json" for metadata, or "bibtex" for a BibTeX entry.
+        response_format: "json" for structured data, or "markdown" for a readable
+            summary.
+        source: "auto" reads Zotero desktop first; "web" reads the Web API only.
+    """
     _validate_key(item_key, "item_key")
     if source == "web":
         result = _get_web().get_item(item_key.strip(), fmt=format)
@@ -687,7 +715,12 @@ def get_item(
 )
 @_handle_tool_errors
 def get_collections(response_format: Literal["json", "markdown"] = "json") -> str:
-    """Returns flat list of collections with key, name, parent, and item count."""
+    """Returns flat list of collections with key, name, parent, and item count.
+
+    Args:
+        response_format: "json" for structured data, or "markdown" for a readable
+            summary.
+    """
     results = _read_local_or_web("get_collections")
     return _render(results, response_format)
 
@@ -705,6 +738,9 @@ def get_notes(parent_key: str) -> str:
 
     Returns ``{items, count}`` for shape consistency with the other
     list-returning read tools (ZOT-31).
+
+    Args:
+        parent_key: Key of the item whose notes to return.
     """
     _validate_key(parent_key, "parent_key")
     results = _read_local_or_web("get_notes", parent_key.strip())
@@ -724,7 +760,11 @@ def get_notes(parent_key: str) -> str:
 )
 @_handle_tool_errors
 def get_item_attachments(parent_key: str) -> str:
-    """Get attachments for a parent item with availability classification."""
+    """Get attachments for a parent item with availability classification.
+
+    Args:
+        parent_key: Key of the item whose attachments to return.
+    """
     _validate_key(parent_key, "parent_key")
     attachments = _read_local_or_web("get_children", parent_key.strip(), item_type="attachment")
 
@@ -834,9 +874,10 @@ def get_pdf_content(item_key: str, extract_text: bool = False) -> str:
 
     # Step 1: Check for PMCID via PMID (skip when extracting — need actual PDF)
     if not extract_text:
+        # Native field on journal articles, an Extra line on other item types.
         pmid_match = re.search(r"PMID:\s*(\d+)", extra)
-        if pmid_match:
-            pmid = pmid_match.group(1)
+        pmid = item.get("PMID") or (pmid_match.group(1) if pmid_match else "")
+        if pmid:
             try:
                 pmcid = _get_web().resolve_pmid_to_pmcid(pmid)
                 if pmcid:
@@ -1167,6 +1208,13 @@ def get_collection_items(
 
     Returns a pagination envelope: items, count, offset, limit, has_more, and
     next_offset (pass it back as ``offset`` to page through large collections).
+
+    Args:
+        collection_key: Zotero collection key, from get_collections.
+        limit: Maximum items to return (default 100).
+        offset: Number of items to skip; pass next_offset from the previous page.
+        response_format: "json" for structured data, or "markdown" for a readable
+            summary.
     """
     _validate_key(collection_key, "collection_key")
     lim = _clamp_limit(limit)
@@ -1181,8 +1229,8 @@ def get_collection_items(
 @mcp.tool(
     annotations=_WR,
     description=(
-        "Add a paper to Zotero from any identifier: DOI, PMID, or URL (PubMed, "
-        "bioRxiv, arXiv, publisher pages). Resolves metadata automatically and "
+        "Add a paper to Zotero from any identifier: DOI, PMID, arXiv ID, or URL "
+        "(PubMed, bioRxiv, arXiv, publisher pages). Resolves metadata automatically and "
         "checks for duplicates. Use this when the user wants to save a paper to "
         "their library. Optional title is only used for bare URLs that can't be scraped. "
         "If you only have structured fields (title/authors/etc.) and no DOI/PMID/URL "
@@ -1197,7 +1245,14 @@ def create_item(
     collection_keys: str | list[str] | None = None,
     tags: str | list[str] | None = None,
 ) -> str:
-    """Create a Zotero item from a DOI, PMID, or URL."""
+    """Create a Zotero item from a DOI, PMID, or URL.
+
+    Args:
+        input: DOI, PMID, arXiv ID, or URL of the paper.
+        title: Title to use for a bare URL that cannot be scraped.
+        collection_keys: One collection key or a list of them to file the item in.
+        tags: One tag or a list of tags to add.
+    """
     if not input or not input.strip():
         raise ValueError("input must not be empty")
     input = input.strip()
@@ -1216,7 +1271,10 @@ def create_item(
     description=(
         "Create a Zotero item with manually provided metadata fields. Use this "
         "instead of create_item when you have structured metadata already (e.g. from "
-        "a conversation) rather than a DOI/URL to resolve. Checks for duplicates."
+        "a conversation) rather than a DOI/URL to resolve. Checks for duplicates. "
+        "For item_type='preprint', set repository (e.g. 'medRxiv') and archive_id "
+        "(e.g. 'arXiv:2504.05278'); both are filled in automatically for arXiv. "
+        "publisher is stored as institution on a report and university on a thesis."
     ),
 )
 @_handle_tool_errors
@@ -1236,8 +1294,31 @@ def create_item_manual(
     extra: str = "",
     collection_keys: str | list[str] | None = None,
     tags: str | list[str] | None = None,
+    repository: str = "",
+    archive_id: str = "",
 ) -> str:
-    """Create a Zotero item with manual metadata."""
+    """Create a Zotero item with manual metadata.
+
+    Args:
+        item_type: Zotero item type, e.g. "journalArticle", "preprint", or "report".
+        title: Item title.
+        creators: List of creators, e.g. [{"firstName": "Ada", "lastName": "Lovelace",
+            "creatorType": "author"}].
+        date: Publication date, e.g. "2024-05-01" or "2024".
+        url: Link to the item.
+        doi: DOI, without the https://doi.org/ prefix.
+        publication_title: Journal or container title.
+        volume: Journal volume.
+        issue: Journal issue.
+        pages: Page range, e.g. "101-110".
+        publisher: Publisher, institution, or university.
+        abstract: Abstract text.
+        extra: Text for the Extra field, one "Name: value" per line.
+        collection_keys: One collection key or a list of them to file the item in.
+        tags: One tag or a list of tags to add.
+        repository: Preprint server, e.g. "medRxiv". Preprints only.
+        archive_id: Preprint identifier, e.g. "arXiv:2504.05278". Preprints only.
+    """
     creators = _parse_list_param(creators)
     collection_keys = _parse_list_param(collection_keys)
     tags = _parse_list_param(tags)
@@ -1257,6 +1338,8 @@ def create_item_manual(
         extra=extra,
         collection_keys=collection_keys,
         tags=tags,
+        repository=repository,
+        archive_id=archive_id,
     )
     return json.dumps(result, ensure_ascii=False)
 
@@ -1274,7 +1357,13 @@ def create_note(
     content: str,
     tags: str | list[str] | None = None,
 ) -> str:
-    """Create a child note on a Zotero item."""
+    """Create a child note on a Zotero item.
+
+    Args:
+        parent_key: Key of the item to attach the note to.
+        content: Note text, as HTML or plain text.
+        tags: One tag or a list of tags to add.
+    """
     _validate_key(parent_key, "parent_key")
     tags = _parse_list_param(tags)
     result = _get_web().create_note(parent_key.strip(), content, tags)
@@ -1298,7 +1387,13 @@ def batch_organize(
     tags: str | list[str] | None = None,
     collection_key: str | None = None,
 ) -> str:
-    """Bulk-add tags and/or collection to multiple items."""
+    """Bulk-add tags and/or collection to multiple items.
+
+    Args:
+        item_keys: One Zotero item key or a list of them.
+        tags: One tag or a list of tags to add.
+        collection_key: Collection to add the items to.
+    """
     item_keys = _parse_list_param(item_keys) or []
     tags = _parse_list_param(tags)
     result = _get_web().batch_organize(item_keys, tags, collection_key)
@@ -1322,7 +1417,12 @@ def batch_organize(
 )
 @_handle_tool_errors
 def find_duplicates(collection_key: str | None = None, limit: str | int = 5000) -> str:
-    """Find duplicate items in the library or a collection."""
+    """Find duplicate items in the library or a collection.
+
+    Args:
+        collection_key: Collection to check. Omit to check the whole library.
+        limit: Maximum items to scan (default 5000).
+    """
     limit_int = _clamp_limit(limit, hi=_MAX_DEDUP_SCAN)
     if collection_key:
         _validate_key(collection_key, "collection_key")
@@ -1340,7 +1440,12 @@ def find_duplicates(collection_key: str | None = None, limit: str | int = 5000) 
 )
 @_handle_tool_errors
 def create_collection(name: str, parent_key: str | None = None) -> str:
-    """Create a collection. Returns the new collection key."""
+    """Create a collection. Returns the new collection key.
+
+    Args:
+        name: Name of the new collection.
+        parent_key: Key of the parent collection. Omit for a top-level collection.
+    """
     result = _get_web().create_collection(name, parent_key)
     return json.dumps(result, ensure_ascii=False)
 
@@ -1360,7 +1465,11 @@ def create_collection(name: str, parent_key: str | None = None) -> str:
 )
 @_handle_tool_errors
 def check_ssl_health(probe: bool = True) -> str:
-    """Run a full SSL/TLS configuration audit and return a JSON report."""
+    """Run a full SSL/TLS configuration audit and return a JSON report.
+
+    Args:
+        probe: Also open test connections to the external services (default True).
+    """
     from zotero_mcp.ssl_health import check_ssl_health as _check
     from zotero_mcp.ssl_health import report_to_dict
 
@@ -1383,7 +1492,11 @@ def check_ssl_health(probe: bool = True) -> str:
 )
 @_handle_tool_errors
 def audit_local_keys(include_items: bool = True) -> str:
-    """Scan local SQLite for invalid collection/item keys."""
+    """Scan local SQLite for invalid collection/item keys.
+
+    Args:
+        include_items: Also check item keys, not only collection keys (default True).
+    """
     from zotero_mcp.local_audit import audit_local_keys as _audit
     from zotero_mcp.local_audit import audit_summary
 
@@ -1400,7 +1513,12 @@ def audit_local_keys(include_items: bool = True) -> str:
 )
 @_handle_tool_errors
 def add_to_collection(item_key: str, collection_key: str) -> str:
-    """Add an existing item to a collection."""
+    """Add an existing item to a collection.
+
+    Args:
+        item_key: Zotero item key (8 characters, e.g. "CV6898XT").
+        collection_key: Zotero collection key, from get_collections.
+    """
     _validate_key(item_key, "item_key")
     _validate_key(collection_key, "collection_key")
     result = _get_web().add_to_collection(item_key.strip(), collection_key.strip())
@@ -1453,10 +1571,19 @@ _ALLOWED_UPDATE_FIELDS = {
     "seriesNumber",
     "PMID",
     "PMCID",
-    # citationKey is deliberately absent even though schema v44 defines it:
-    # Better BibTeX pins keys through a "Citation Key:" line in Extra, and a
-    # native citationKey written here would diverge from the pinned key.
+    # Type-specific name of the base field publisher on preprint. The API
+    # rejects "publisher" on a preprint with HTTP 400 and wants "repository".
+    "repository",
+    "institution",  # the same base field on report and manuscript
+    "university",  # and on thesis
+    "archiveID",  # preprint, e.g. "arXiv:2504.05278"
+    # Zotero and Better BibTeX keep the key in this native field; a
+    # "Citation Key:" line in Extra no longer changes it (seen 2026-12-28).
+    # WebClient.update_item keeps an existing Extra line in step.
+    "citationKey",
 }
+
+_CITATION_KEY_RE = re.compile(r"[^\s,{}\\\"#%~]+")
 
 
 @mcp.tool(
@@ -1467,28 +1594,34 @@ _ALLOWED_UPDATE_FIELDS = {
         "Uses optimistic locking to prevent overwriting concurrent changes. "
         "PMID, PMCID, and journalAbbreviation are journalArticle fields; for "
         "other item types put PMID/PMCID in 'extra' as 'PMID: <id>' lines "
-        "(preserve existing Extra lines such as 'Citation Key:'). citationKey "
-        "is not writable here: Better BibTeX pins keys via Extra."
+        "(preserve existing Extra lines). repository and archiveID are preprint "
+        "fields. Instead of publisher, a report uses institution and a thesis "
+        "uses university. Set citationKey to change the citation key; documents that "
+        "already cite the old key will stop resolving, so confirm with the user."
     ),
 )
 @_handle_tool_errors
 def update_item(item_key: str, fields: dict | str) -> str:
-    """Update item fields. Uses optimistic locking with version check."""
+    """Update item fields. Uses optimistic locking with version check.
+
+    Args:
+        item_key: Zotero item key (8 characters, e.g. "CV6898XT").
+        fields: Zotero field names and new values, e.g. {"title": "New title"}.
+    """
     _validate_key(item_key, "item_key")
     fields = _parse_dict_param(fields, "fields")  # tolerate JSON-string input (ZOT-31)
     if not fields:
         raise ValueError("fields must not be empty")
     disallowed = set(fields.keys()) - _ALLOWED_UPDATE_FIELDS
     if disallowed:
-        hint = ""
-        if "citationKey" in disallowed:
-            hint = (
-                " citationKey is managed by Better BibTeX through a 'Citation Key:' "
-                "line in 'extra'; edit that line instead."
-            )
         raise ValueError(
             f"Fields not allowed for update: {', '.join(sorted(disallowed))}. "
-            f"Allowed fields: {', '.join(sorted(_ALLOWED_UPDATE_FIELDS))}.{hint}"
+            f"Allowed fields: {', '.join(sorted(_ALLOWED_UPDATE_FIELDS))}."
+        )
+    if "citationKey" in fields and not _CITATION_KEY_RE.fullmatch(str(fields["citationKey"])):
+        raise ValueError(
+            "citationKey must be non-empty, with no spaces and none of these "
+            'characters: , { } \\ " # % ~'
         )
     result = _get_web().update_item(item_key.strip(), fields)
     return json.dumps(result, ensure_ascii=False)
@@ -1506,7 +1639,11 @@ def update_item(item_key: str, fields: dict | str) -> str:
 )
 @_handle_tool_errors
 def trash_items(item_keys: str | list[str]) -> str:
-    """Move items to Zotero trash."""
+    """Move items to Zotero trash.
+
+    Args:
+        item_keys: One Zotero item key or a list of them.
+    """
     keys = _parse_list_param(item_keys) or []
     if not keys:
         raise ValueError("item_keys must not be empty")
@@ -1920,13 +2057,14 @@ def _fetch_item_metadata(item_keys: list[str]) -> tuple[dict[str, dict], list[st
 
 
 @mcp.tool(
-    annotations=_WL,
+    annotations=_DL,
     description=(
         "Insert live Zotero citation field codes into an existing Word document. "
         "Finds [@ITEM_KEY] markers in the .docx and replaces them with Zotero "
         "field codes. Use this to add citations to a document the user already has; "
         "to create a NEW .docx from markdown instead, use write_cited_document. "
-        "Preserves existing formatting, styles, images, and layout."
+        "Preserves existing formatting, styles, images, and layout. Overwrites the "
+        "original document unless output_path is set."
     ),
 )
 @_handle_tool_errors
@@ -2002,12 +2140,13 @@ def insert_citations(document_path: str, output_path: str | None = None) -> str:
 
 
 @mcp.tool(
-    annotations=_WL,
+    annotations=_DL,
     description=(
         "Create a new Word document from markdown text with live Zotero citations. "
         "Use [@ITEM_KEY] markers in the content for citations. Use this when writing "
         "a new document from scratch (e.g. literature review, manuscript draft). "
-        "For adding citations to an existing document, use insert_citations instead."
+        "For adding citations to an existing document, use insert_citations instead. "
+        "Replaces any file already at output_path."
     ),
 )
 @_handle_tool_errors
@@ -2531,7 +2670,23 @@ def query_knowledge_graph(
     years: int = 3,
     response_format: Literal["json", "markdown"] = "json",
 ) -> str:
-    """Query the knowledge graph (uses cached graph)."""
+    """Query the knowledge graph (uses cached graph).
+
+    Args:
+        query_type: Which analysis to run.
+        doi: Paper DOI, for neighborhood and citation_velocity.
+        doi_a: First paper DOI, for path.
+        doi_b: Second paper DOI, for path.
+        depth: Citation steps to follow, for neighborhood.
+        limit: Maximum results (default 10).
+        topic: Subfield name to filter by, for timeline.
+        start_year: First year to include, for timeline and topic_evolution
+            (0 = no limit).
+        end_year: Last year to include, for the same two analyses (0 = no limit).
+        years: Length of the recent window in years, for trending.
+        response_format: "json" for structured data, or "markdown" for a readable
+            summary.
+    """
     kg = _get_or_build_kg()
 
     # On a large library these can enumerate many rows; cap to `limit` so a
@@ -2606,7 +2761,12 @@ def find_related_papers(
     item_keys: str | list[str],
     limit: str | int = 10,
 ) -> str:
-    """Get paper recommendations from Semantic Scholar."""
+    """Get paper recommendations from Semantic Scholar.
+
+    Args:
+        item_keys: One Zotero item key or a list of them.
+        limit: Maximum recommendations (default 10).
+    """
     keys = _parse_list_param(item_keys) or []
     if not keys:
         raise ValueError("item_keys must not be empty")
@@ -2717,7 +2877,14 @@ def query_authors(
     limit: int = 10,
     depth: int = 1,
 ) -> str:
-    """Query the author co-citation network."""
+    """Query the author co-citation network.
+
+    Args:
+        query_type: Which analysis to run.
+        author_name: Author to look up, for coauthors_of and network.
+        limit: Maximum results (default 10).
+        depth: Co-authorship steps to follow, for network.
+    """
     kg = _get_or_build_kg()
     limit = _clamp_limit(limit, lo=1, hi=200)
 
@@ -2747,7 +2914,7 @@ def query_authors(
 
 
 @mcp.tool(
-    annotations=_RL,
+    annotations=_DL,
     description=(
         "Export the knowledge graph as an interactive HTML visualization that opens "
         "in any browser. Use this when the user wants to see their citation network "

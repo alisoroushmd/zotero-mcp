@@ -974,6 +974,7 @@ def test_update_item_accepts_schema_v44_fields():
         "seriesText": "Series B",
         "section": "Health",
         "seriesNumber": "12",
+        "repository": "arXiv",
     }
     with patch.object(srv, "_get_web") as mock_web:
         mock_web.return_value.update_item.return_value = {"key": "ABCD2345", "version": 9}
@@ -982,17 +983,16 @@ def test_update_item_accepts_schema_v44_fields():
     mock_web.return_value.update_item.assert_called_once_with("ABCD2345", fields)
 
 
-def test_update_item_still_rejects_citation_key_with_extra_hint():
-    """citationKey stays blocked: Better BibTeX pins keys via Extra."""
+def test_update_item_accepts_citation_key():
+    """citationKey is a native field since schema v44; Better BibTeX reads it there."""
     import json as _json
 
     import zotero_mcp.server as srv
 
     with patch.object(srv, "_get_web") as mock_web:
+        mock_web.return_value.update_item.return_value = {"key": "ABCD2345", "version": 9}
         result = _json.loads(srv.update_item("ABCD2345", {"citationKey": "soroush2026"}))
-    assert result["error"] == "invalid_input"
-    assert "Citation Key:" in result["message"]
-    mock_web.return_value.update_item.assert_not_called()
+    assert result == {"key": "ABCD2345", "version": 9}
 
 
 # -- stale-read bypass and version-conflict surfacing --

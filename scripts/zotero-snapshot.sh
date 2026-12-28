@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 # Zotero SQLite snapshot for the Claude Code PreToolUse hook.
 #
+# Canonical, versioned copy: ~/code/zotero-mcp/scripts/zotero-snapshot.sh
+# Installed copy (the one ~/.claude/settings.json runs): ~/Zotero/_scripts/snapshot.sh
+# Keep the two identical.
+#
 # Usage: zotero-snapshot.sh [reason]
 #   reason: short tag (e.g. the MCP tool name) recorded in the filename.
-# Env overrides: ZOTERO_DB, SNAPSHOT_DIR, RETENTION_DAYS, SQLITE3.
+# Env overrides: ZOTERO_DB, SNAPSHOT_DIR, KEEP_NEWEST, DAILY_DAYS,
+#   RESTORE_POINT_DAYS, SQLITE3.
+#
+# Cleanup (runs only after the new snapshot has been verified) keeps:
+#   - the newest KEEP_NEWEST snapshots, for undoing recent single writes
+#   - the first snapshot of each day for DAILY_DAYS days (state before that day)
+#   - session restore points (apply-plan*, manual*) and the snapshot taken before
+#     emptying the trash, for RESTORE_POINT_DAYS days
+# and deletes the rest. Files not named by this script are never touched.
 #
 # Exit codes (Claude Code hook semantics):
 #   0  verified, non-empty snapshot written; path printed on stderr
@@ -33,7 +45,9 @@ set -uo pipefail
 
 ZOTERO_DB="${ZOTERO_DB:-$HOME/Zotero/zotero.sqlite}"
 SNAPSHOT_DIR="${SNAPSHOT_DIR:-$HOME/Zotero/_snapshots}"
-RETENTION_DAYS="${RETENTION_DAYS:-14}"
+KEEP_NEWEST="${KEEP_NEWEST:-20}"
+DAILY_DAYS="${DAILY_DAYS:-30}"
+RESTORE_POINT_DAYS="${RESTORE_POINT_DAYS:-90}"
 SQLITE3="${SQLITE3:-}"
 REASON="${1:-manual}"
 
@@ -57,7 +71,9 @@ fi
 mkdir -p "$SNAPSHOT_DIR" || fail "cannot create $SNAPSHOT_DIR"
 
 TS=$(date +%Y%m%d-%H%M%S)
-DEST="$SNAPSHOT_DIR/${TS}_${REASON_SAFE}.sqlite"
+# The PID keeps concurrent hook runs (parallel MCP writes) in the same second
+# from writing, verifying, or aborting on one shared file (2026-10-03).
+DEST="$SNAPSHOT_DIR/${TS}_${REASON_SAFE}_$$.sqlite"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/zotero-snapshot.XXXXXX") || fail "cannot create temp dir"
 
 cleanup() {
@@ -125,9 +141,31 @@ integrity=$("$SQLITE3" "$DEST" "PRAGMA integrity_check;" 2>&1) || abort "integri
 items=$("$SQLITE3" "$DEST" "SELECT count(*) FROM items;" 2>&1) || abort "cannot read items table: $items"
 [[ "$items" =~ ^[0-9]+$ && "$items" -gt 0 ]] || abort "snapshot has no items (count=$items)"
 
-# Prune snapshots older than RETENTION_DAYS days, and any stale 0-byte leftovers.
-find "$SNAPSHOT_DIR" -maxdepth 1 -name '*.sqlite' -type f -mtime "+${RETENTION_DAYS}" -delete 2>/dev/null || true
-find "$SNAPSHOT_DIR" -maxdepth 1 -name '*.sqlite' -type f -size 0 -delete 2>/dev/null || true
+prune() {
+  local daily_cut restore_cut f base day reason prev="" first total i=0 removed=0
+  local files=("$SNAPSHOT_DIR"/[0-9]*_*.sqlite)  # names start with a timestamp, so this is oldest first
+  daily_cut=$(date -v-"${DAILY_DAYS}"d +%Y%m%d) || return 0
+  restore_cut=$(date -v-"${RESTORE_POINT_DAYS}"d +%Y%m%d) || return 0
+  [[ "$KEEP_NEWEST" =~ ^[0-9]+$ && "$daily_cut" =~ ^[0-9]{8}$ && "$restore_cut" =~ ^[0-9]{8}$ ]] || return 0
+  total=${#files[@]}
+  for f in "${files[@]}"; do
+    i=$((i + 1))
+    base=${f##*/}
+    [[ "$base" =~ ^([0-9]{8})-[0-9]{6}_(.+)\.sqlite$ && -f "$f" ]] || continue
+    day=${BASH_REMATCH[1]} reason=${BASH_REMATCH[2]}
+    if [[ ! -s "$f" ]]; then rm -f -- "$f"; continue; fi  # empty leftover
+    first=0; [[ "$day" != "$prev" ]] && first=1
+    prev=$day
+    [[ $((total - i)) -lt $KEEP_NEWEST ]] && continue
+    [[ $first -eq 1 && "$day" -ge "$daily_cut" ]] && continue
+    case "$reason" in
+      apply-plan*|manual*|empty_trash*) [[ "$day" -ge "$restore_cut" ]] && continue ;;
+    esac
+    rm -f -- "$f" && removed=$((removed + 1))
+  done
+  [[ $removed -eq 0 ]] || echo "zotero-snapshot: cleaned up $removed old snapshot(s)" >&2
+}
+prune || true
 
 echo "zotero-snapshot: OK ($method, $items items, $size bytes): $DEST" >&2
 exit 0

@@ -78,3 +78,9 @@ asyncio_mode = "auto"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zotero_mcp"]
+
+# The MCP clients launch this via `uvx --from file:///.../zotero-mcp`. uv's
+# default cache key for a local source is pyproject.toml alone, so source-only
+# edits kept serving a stale cached build. Rebuild when any source file changes.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]

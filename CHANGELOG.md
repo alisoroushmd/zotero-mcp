@@ -6,7 +6,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Tool results and failures follow MCP conventions.** (`tool_contract.py`,
+  `server.py`, `tests/test_tool_contract.py`)
+  - A failed call is now flagged with `isError`. It used to look like a
+    successful result. The JSON error text is unchanged.
+  - Structured content is the result object itself, not JSON escaped inside a
+    string.
+  - Every tool has a title, every parameter is described in the input schema,
+    and the server reports its own version instead of FastMCP's.
+  - `insert_citations`, `write_cited_document` and `export_knowledge_graph` are
+    marked destructive because they can replace an existing file.
+  - `server_status` now lists `inspect_trash`, `plan_attachment_migration` and
+    `migrate_attachments`. (`capabilities.py`)
+
 ### Fixed
+
+- **Seven metadata and PDF defects found while adding four papers on
+  2026-12-28.** (`web_client.py`, `server.py`, `tests/test_item_metadata.py`,
+  `tests/test_server.py`)
+  - An arXiv link was saved as a bare webpage titled with its URL and reported
+    as a success. arXiv registers its DOIs with DataCite, so the CrossRef
+    fallback could never find them. arXiv links (abs, pdf, html), DOIs and IDs
+    now resolve through DataCite, then arXiv's own API, before any other
+    source. A link that names a paper but cannot be resolved now fails and
+    saves nothing; an ordinary page saved as a stub returns
+    `metadata_resolved: false` and a warning.
+  - An arXiv DOI failed with "No metadata found" (same cause).
+  - `update_item` now accepts `citationKey`. The advised `Citation Key:` line
+    in Extra no longer changes the key. An existing Extra line is rewritten to
+    match, so the two cannot diverge.
+  - PubMed imports store the PMID and PMCID in their own fields on a
+    journalArticle (Extra on other types) and fill `journalAbbreviation` with
+    the NLM abbreviation. `get_pdf_content` reads the native PMID. The DOI is
+    no longer looked up inside the article's reference list.
+  - `update_item` accepts `archiveID`; `create_item_manual` takes `repository`
+    and `archive_id`, both inferred for arXiv. Fields that a preprint does not
+    have (publisher, journal, volume, ISSN) are dropped before saving.
+  - A chapter in a book series stored the series name as the book title.
+  - `attach_pdf` tried one Unpaywall link and gave up. It now tries every
+    Unpaywall location, then OpenAlex, and returns `free_pdf_urls` for copies
+    that exist but refuse automated download. It also reads the DOI from the
+    cloud when the desktop has not synced the item yet.
+
+- **Three metadata defects found while adding 27 records on 2026-12-28.**
+  (`web_client.py`, `server.py`, `tests/test_item_metadata.py`)
+  - Group authors ("SCENIC Guideline Development Panel") were dropped from
+    PubMed and CrossRef imports. They are now kept, in order, as single-name
+    creators.
+  - HTML entities from CrossRef were saved as text ("1 + 1 &gt; 2"). They are
+    now decoded in titles, abstracts, journal and publisher names, and author
+    names; URLs are left alone.
+  - A report could not be given an institution: `create_item_manual` sent
+    `publisher`, which the API rejects on that type, and `update_item` refused
+    `institution`. The publisher is now stored under the item type's own field
+    (institution on a report, university on a thesis, and so on), also on
+    CrossRef imports, and `update_item` accepts `institution` and `university`.
 
 - **`find_duplicates` missed real duplicates on any library over one page.**
   The tool clamped `limit` to 100 and issued a single request, so
@@ -44,8 +100,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - **`update_item` rejected valid schema fields.** `journalAbbreviation`,
   `PMID`, `PMCID`, `seriesText`, `section` and `seriesNumber` (all defined
-  in Zotero global schema v44) are now allowed. `citationKey` stays blocked
-  because Better BibTeX pins keys through Extra. (`server.py`,
+  in Zotero global schema v44) are now allowed. (`server.py`,
   `tests/test_server.py`)
 
 - **ZOT-46: `trash_items` permanently deleted items instead of trashing
